@@ -939,15 +939,16 @@ export const processCheckIn = async ({
     );
 
     if (!attendanceSession) {
-        attendanceSession = {
+        checkIn.sessions.push({
             sessionId: currentSession.sessionId,
             date: currentSession.date,
             sessionName: currentSession.name,
             checkedIn: false,
             checkedInAt: null,
             method: "qr",
-        };
-        checkIn.sessions.push(attendanceSession);
+        });
+        // Re-grab the Mongoose subdocument so subsequent mutations persist on save()
+        attendanceSession = checkIn.sessions[checkIn.sessions.length - 1];
     }
 
     /*
@@ -1280,15 +1281,16 @@ export const processManualCheckIn = async ({
     );
 
     if (!attendanceSession) {
-        attendanceSession = {
+        checkIn.sessions.push({
             sessionId: eventSession.sessionId,
             date: eventSession.date,
             sessionName: eventSession.name,
             checkedIn: false,
             checkedInAt: null,
             method: "manual",
-        };
-        checkIn.sessions.push(attendanceSession);
+        });
+        // Re-grab the Mongoose subdocument so subsequent mutations persist on save()
+        attendanceSession = checkIn.sessions[checkIn.sessions.length - 1];
     }
 
     const isMember = checkIn.memberType === "ace";

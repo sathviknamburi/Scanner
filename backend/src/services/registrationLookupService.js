@@ -94,6 +94,10 @@ export const cleanMemberId = (value = "") => {
     if (!cleaned || PLACEHOLDER_IDS.has(cleaned)) {
         return "";
     }
+    // Reject payment references mistakenly stored in acm_id fields (e.g. ACE_REG.students)
+    if (cleaned.startsWith("OFFLINE-") || cleaned.startsWith("OFFLINE ")) {
+        return "";
+    }
     return cleaned;
 };
 
@@ -432,7 +436,18 @@ const resolveSourceConfig = (event, overrideConfig = {}) => {
             cfg.membersCollection ||
             process.env.ACM_MEMBERS_COLLECTIONS ||
             process.env.ACM_MEMBERS_COLLECTION
-    );
+    ).filter((name) => {
+        // ACE_REG.students holds ALL EvolveX students (including non-ACM with payment refs in acm_id),
+        // so it must NEVER be treated as an ACM-only membership collection.
+        return !(membersDbName.toLowerCase() === "ace_reg" && name.toLowerCase() === "students");
+    });
+
+    // Optional token-to-identity resolver collection (e.g. ACE_REG.students holds 16-char QR tokens + phone).
+    // Matches here ONLY help resolve a scanned QR token to phone/acm_id — they NEVER assert isMember = true.
+    const tokenResolverCollection =
+        String(cfg.tokenResolverCollection || "").trim() ||
+        String(process.env.ACM_TOKEN_COLLECTION || "").trim() ||
+        (membersDbName.toLowerCase() === "ace_reg" ? "students" : "");
 
     return {
         mongoUri,
@@ -442,6 +457,7 @@ const resolveSourceConfig = (event, overrideConfig = {}) => {
         membersMongoUri,
         membersDbName,
         membersCollections,
+        tokenResolverCollection,
     };
 };
 
@@ -567,10 +583,39 @@ const loadAllMemberDocs = async (cfg) => {
 };
 
 /**
- * Find a student across all configured ACM member collections (e.g.
- * ACE_REG.registrations, ACE_REG.batch_2025, ACE_REG.students).
- * If matched in a collection without email (like `students`), performs a
- * second pass by phone/aceId to enrich with email if available.
+ * Optional read-only resolver for a QR token stored in a non-membership table
+ * such as ACE_REG.students (which maps 16-char `token` -> `phone` / `acm_id`).
+ * NEVER sets isMember = true; membership is decided strictly by `membersCollections`.
+ */
+const resolveTokenViaStudentsTable = async (cfg, token) => {
+    if (!cfg.tokenResolverCollection || !cfg.membersMongoUri) return null;
+    const clean = String(token || "").trim();
+    if (!clean) return null;
+
+    try {
+        const membersDb = await getMongoDbHandle({
+            mongoUri: cfg.membersMongoUri,
+            dbName: cfg.membersDbName,
+        });
+        const exactCI = caseInsensitiveExact(clean);
+        const doc = await membersDb.collection(cfg.tokenResolverCollection).findOne({
+            $or: [{ token: clean }, { verifyId: exactCI }, { acm_id: exactCI }],
+        });
+        if (!doc) return null;
+        return {
+            phone: normalizePhone(doc.phone ?? doc.mobile ?? doc.whatsappNumber ?? ""),
+            aceId: cleanMemberId(doc.acm_id ?? doc.aceId ?? ""),
+            name: String(doc.name ?? "").trim(),
+        };
+    } catch (err) {
+        console.warn(`Token resolver lookup warning (${cfg.tokenResolverCollection}):`, err.message);
+        return null;
+    }
+};
+
+/**
+ * Find a student strictly across verified ACM member collections (e.g.
+ * ACE_REG.registrations, ACE_REG.batch_2025).
  */
 const findInMembersCollections = async (cfg, token) => {
     if (!cfg.membersCollections.length) return null;
@@ -606,35 +651,6 @@ const findInMembersCollections = async (cfg, token) => {
             }
         } catch (err) {
             console.warn(`ACM members lookup warning (${colName}):`, err.message);
-        }
-    }
-
-    // If matched in `students` (no email field), enrich via phone / aceId from other collections.
-    if (matched && !matched.email && (matched.phone || matched.aceId)) {
-        const enrichClauses = [];
-        if (matched.phone) {
-            enrichClauses.push({ phone: new RegExp(`${matched.phone}$`) });
-        }
-        if (matched.aceId) {
-            const idCI = caseInsensitiveExact(matched.aceId);
-            enrichClauses.push({ aceId: idCI }, { originalAceId: idCI }, { acm_id: idCI });
-        }
-        if (enrichClauses.length) {
-            for (const colName of cfg.membersCollections) {
-                try {
-                    const extra = await membersDb.collection(colName).findOne({
-                        $and: [{ email: { $exists: true, $ne: "" } }, { $or: enrichClauses }],
-                    });
-                    if (extra) {
-                        const normExtra = normalizeRegistrationDoc(extra);
-                        matched.email = matched.email || normExtra.email;
-                        matched.aceId = normExtra.aceId || matched.aceId;
-                        break;
-                    }
-                } catch {
-                    // Continue searching remaining collections
-                }
-            }
         }
     }
 
@@ -748,9 +764,22 @@ export const findRegistrationInMongo = async ({
         return { configured: true, found: false, isRegistered: false, isMember: false, participant: null };
     }
 
-    // 1. Check ACM All Members DB (ACE_REG) first so we can enrich identifiers (email/phone/aceId)
-    //    even if the QR card only holds a `students.token` or `acm_id`.
-    const memberMatch = await findInMembersCollections(cfg, token);
+    // 1. Check verified ACM All Members collections (ACE_REG.registrations, batch_2025).
+    let memberMatch = await findInMembersCollections(cfg, token);
+
+    // 1b. If not found directly, try resolving a QR `token` via the token table (ACE_REG.students)
+    //     purely to get phone/acm_id — never to assume ACM membership.
+    let tokenHint = null;
+    if (!memberMatch) {
+        tokenHint = await resolveTokenViaStudentsTable(cfg, token);
+        if (tokenHint) {
+            for (const key of [tokenHint.aceId, tokenHint.phone]) {
+                if (!key) continue;
+                memberMatch = await findInMembersCollections(cfg, key);
+                if (memberMatch) break;
+            }
+        }
+    }
 
     if (!cfg.collectionName) {
         return {
@@ -771,19 +800,24 @@ export const findRegistrationInMongo = async ({
     const collection = db.collection(cfg.collectionName);
 
     const identityClauses = [...identityQuery.$or];
+    const extraKeys = [];
     if (memberMatch) {
-        for (const extra of [
+        extraKeys.push(
             memberMatch.email,
             memberMatch.aceId,
             memberMatch.originalAceId,
             memberMatch.regNo,
             memberMatch.verifyId,
-            memberMatch.phone,
-        ]) {
-            if (!extra) continue;
-            const extraQuery = buildIdentityQuery(extra);
-            if (extraQuery?.$or) identityClauses.push(...extraQuery.$or);
-        }
+            memberMatch.phone
+        );
+    }
+    if (tokenHint) {
+        extraKeys.push(tokenHint.aceId, tokenHint.phone);
+    }
+    for (const extra of extraKeys) {
+        if (!extra) continue;
+        const extraQuery = buildIdentityQuery(extra);
+        if (extraQuery?.$or) identityClauses.push(...extraQuery.$or);
     }
 
     const combinedIdentity = { $or: identityClauses };

@@ -119,12 +119,25 @@ function Scanner() {
 
     // Optional event selection for admins
     const [eventsList, setEventsList] = useState([]);
+    const [eventsLoaded, setEventsLoaded] = useState(false);
     const [selectedEventObj, setSelectedEventObj] = useState(null);
 
     const html5QrCodeRef = useRef(null);
     const autoResumeTimerRef = useRef(null);
     const selectedEventIdRef = useRef(localStorage.getItem("last_event_id") || "");
+    const modeRef = useRef("camera");
+    const processingRef = useRef(false);
+    const scanningRef = useRef(false);
+    const handledRouteTokenRef = useRef(null);
     const scannerRegionId = "qr-reader-region";
+
+    useEffect(() => {
+        modeRef.current = mode;
+    }, [mode]);
+
+    useEffect(() => {
+        scanningRef.current = scanning;
+    }, [scanning]);
 
     let currentUser = null;
     try {
@@ -166,6 +179,9 @@ function Scanner() {
             })
             .catch((err) => {
                 console.error("Failed to load events for scanner:", err);
+            })
+            .finally(() => {
+                setEventsLoaded(true);
             });
     }, []);
 
@@ -186,12 +202,13 @@ function Scanner() {
         }
     };
 
-    // Handle token from URL if loaded as /checkin/scan/:qrToken
+    // Handle token from URL if loaded as /checkin/scan/:qrToken (wait for events to load so activeEventId is accurate)
     useEffect(() => {
-        if (routeQrToken) {
-            handleScanToken(routeQrToken);
-        }
-    }, [routeQrToken]);
+        if (!routeQrToken || !eventsLoaded) return;
+        if (handledRouteTokenRef.current === routeQrToken) return;
+        handledRouteTokenRef.current = routeQrToken;
+        handleScanToken(routeQrToken);
+    }, [routeQrToken, eventsLoaded]);
 
     const extractToken = (rawText) => {
         if (!rawText) return "";
@@ -210,7 +227,7 @@ function Scanner() {
     };
 
     const handleScanToken = async (rawToken) => {
-        if (processing) return;
+        if (processingRef.current) return;
         const rawScan = String(rawToken || "").trim();
         const token = extractToken(rawScan);
         if (!token) return;
@@ -218,6 +235,7 @@ function Scanner() {
         const activeEventId = selectedEventIdRef.current || manualForm.eventId || null;
 
         try {
+            processingRef.current = true;
             setProcessing(true);
             setScanResult(null);
 
@@ -268,13 +286,20 @@ function Scanner() {
                 toast.error(userMsg);
             }
         } finally {
+            processingRef.current = false;
             setProcessing(false);
             if (autoResumeTimerRef.current) {
                 clearTimeout(autoResumeTimerRef.current);
+                autoResumeTimerRef.current = null;
             }
-            autoResumeTimerRef.current = setTimeout(() => {
-                resumeScanner();
-            }, 2500);
+            // Only auto-resume when actively scanning in camera mode
+            if (modeRef.current === "camera" && scanningRef.current) {
+                autoResumeTimerRef.current = setTimeout(() => {
+                    if (modeRef.current === "camera" && scanningRef.current) {
+                        resumeScanner();
+                    }
+                }, 2500);
+            }
         }
     };
 
@@ -346,6 +371,10 @@ function Scanner() {
     };
 
     const stopScanner = async () => {
+        if (autoResumeTimerRef.current) {
+            clearTimeout(autoResumeTimerRef.current);
+            autoResumeTimerRef.current = null;
+        }
         if (html5QrCodeRef.current) {
             try {
                 if (html5QrCodeRef.current.isScanning) {
@@ -354,9 +383,11 @@ function Scanner() {
             } catch (err) {
                 console.error("Camera stop error:", err);
             } finally {
+                scanningRef.current = false;
                 setScanning(false);
             }
         } else {
+            scanningRef.current = false;
             setScanning(false);
         }
     };
@@ -378,9 +409,9 @@ function Scanner() {
             clearTimeout(autoResumeTimerRef.current);
             autoResumeTimerRef.current = null;
         }
-        if (processing || startingScanner) return;
+        if (modeRef.current !== "camera" || processingRef.current || startingScanner) return;
         setScanResult(null);
-        if (html5QrCodeRef.current && scanning) {
+        if (html5QrCodeRef.current && scanningRef.current) {
             try {
                 html5QrCodeRef.current.resume();
             } catch (e) {
@@ -409,7 +440,7 @@ function Scanner() {
     // Manual Submit
     const handleManualSubmit = async (e) => {
         e.preventDefault();
-        if (processing) return;
+        if (processingRef.current) return;
 
         const trimmedEventId = manualForm.eventId.trim();
         const trimmedParticipantId = manualForm.participantId.trim();
@@ -435,6 +466,7 @@ function Scanner() {
         }
 
         try {
+            processingRef.current = true;
             setProcessing(true);
             setScanResult(null);
 
@@ -494,6 +526,7 @@ function Scanner() {
                 toast.error(userMsg);
             }
         } finally {
+            processingRef.current = false;
             setProcessing(false);
         }
     };
@@ -519,6 +552,7 @@ function Scanner() {
                         <button
                             className={mode === "camera" ? "mode-btn active" : "mode-btn"}
                             onClick={() => {
+                                modeRef.current = "camera";
                                 setMode("camera");
                                 setScanResult(null);
                             }}
@@ -528,6 +562,7 @@ function Scanner() {
                         <button
                             className={mode === "manual" ? "mode-btn active" : "mode-btn"}
                             onClick={() => {
+                                modeRef.current = "manual";
                                 stopScanner();
                                 setMode("manual");
                                 setScanResult(null);
@@ -628,6 +663,7 @@ function Scanner() {
                                 <Button
                                     variant="secondary"
                                     onClick={() => {
+                                        modeRef.current = "manual";
                                         stopScanner();
                                         setMode("manual");
                                     }}

@@ -275,7 +275,11 @@ function EventDetails() {
         setCheckInMongoDbName(event.checkIn?.sourceConfig?.mongoDbName || "");
         setCheckInMongoCollection(event.checkIn?.sourceConfig?.mongoCollection || "");
         setCheckInMongoEventFilter(event.checkIn?.sourceConfig?.mongoEventFilter || event.eventName || "");
-        setCheckInMembersCollection(event.checkIn?.sourceConfig?.membersCollection || "");
+        setCheckInMembersCollection(
+            event.checkIn?.sourceConfig?.membersCollections ||
+            event.checkIn?.sourceConfig?.membersCollection ||
+            ""
+        );
         setCheckInSessions(event.checkIn?.sessions || []);
 
         if (event.eventDate) {
@@ -1099,7 +1103,7 @@ function EventDetails() {
                                                 label="ACM Members Collection(s) (comma-separated, optional)"
                                                 value={checkInMembersCollection}
                                                 onChange={(e) => setCheckInMembersCollection(e.target.value)}
-                                                placeholder="e.g. registrations,batch_2025,students"
+                                                placeholder="e.g. registrations,batch_2025"
                                             />
                                             <Input
                                                 label={

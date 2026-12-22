@@ -32,11 +32,6 @@ const userSchema = new mongoose.Schema(
         alternatePhone: {
             type: String
         },
-        _dummy: {
-            type: String,
-            required: true,
-            minlength: 6
-        },
 
         role: {
             type: String,
